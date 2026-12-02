@@ -10,6 +10,10 @@
 //   24-hour window swings more: a 5% stop would fire on ordinary noise and
 //   strand the bot in cash while the market recovers. 10% is still far
 //   inside the race guardrail of 25% maximum drawdown.
+// - Dip filter: a new slice is never bought on a bar that just fell more
+//   than 1% in one minute, so the scale-in does not buy the top of a crash.
+//   It only delays buys by a bar, never blocks them, so the guardrail trade
+//   count is unaffected.
 // - No filler trades. The 24-hour race needs only 1 filled trade to meet
 //   its guardrail, and the core's 10 scale-in buys already bank that. A
 //   filler pair (sell a slice, buy it back a bar later) costs about $0.26
@@ -36,6 +40,7 @@ let ema50: number | null = null; // EMA(50) of closes, float
 let peakEquity = 0n; // highest equity seen, quote units
 let stopped = false; // drawdown stop fired, waiting to re-enter
 let closesSeen = 0;
+let prevClose: bigint | null = null; // previous bar's close, for the dip filter
 
 function sellQty(state: BarsState, valueUnits: bigint): bigint {
   const close = state.close(SYMBOL);
@@ -57,6 +62,14 @@ await runBars({
     if (bar === undefined) return [];
     const close = BigInt(bar.c);
     closesSeen += 1;
+    // Dip filter: never buy a new slice on a bar that just fell more than
+    // 1% in one minute. Catching a falling knife bar by bar is how a
+    // scale-in buys the top of a crash; waiting one bar costs nothing in a
+    // steady market and keeps the early slices out of a sharp drop. The
+    // filter only delays buys, it never blocks them outright, so the bot
+    // still banks its scale-in trades for the race guardrail.
+    const sharpDrop = prevClose !== null && close * 100n < prevClose * 99n;
+    prevClose = close;
     if (ema50 === null) ema50 = Number(close);
     else ema50 += (2 / 51) * (Number(close) - ema50);
     if (state.equity > peakEquity) peakEquity = state.equity;
@@ -79,8 +92,9 @@ await runBars({
       }
       return [];
     }
-    // Core scale-in: one $100 slice per bar until fully invested.
-    if (state.cash >= SLICE) return [buy(state)];
+    // Core scale-in: one $100 slice per bar until fully invested,
+    // skipping bars that just fell more than 1% in a minute.
+    if (state.cash >= SLICE && !sharpDrop) return [buy(state)];
     return [];
   },
 });
